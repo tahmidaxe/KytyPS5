@@ -441,6 +441,19 @@ if ($vblankHz -gt 60 -and $titleId -match '^PPSA0134[0-2]$' -and "$($environment
 	$environment['KYTY_GAME_CONVARS'] = (@($environment['KYTY_GAME_CONVARS'], 'gameMinDeltaTime=0.004') | Where-Object { $_ }) -join ';'
 }
 
+# Fixed-refresh 3x at 165 Hz renders at 55 fps. The title's default correction
+# produces a large camera step about every fifth of a second at this rate.
+# Use smaller corrections while retaining the title's elapsed-time clock.
+if (!$Precompile -and $Fullscreen -and $vblankHz -eq 120 -and
+    $titleId -eq 'PPSA01341' -and $param.contentVersion -eq '01.007.000' -and
+    $environment['KYTY_FRAMEGEN'] -eq '2' -and $environment['KYTY_FRAMEGEN_BACKEND'] -ne 'fsr' -and
+    $environment['KYTY_FRAMEGEN_OUTPUT_FPS'] -eq '165' -and $environment['KYTY_DS_CINEMATIC_FPS'] -eq '0' -and
+    $environment['KYTY_VRR'] -ne '1' -and
+    $environment['KYTY_GAME_CONVARS'] -notmatch '(?:^|[;,])\s*gameDeltaTimeCorrectionTolorance\s*=') {
+    $environment['KYTY_GAME_CONVARS'] = ($environment['KYTY_GAME_CONVARS'], 'gameDeltaTimeCorrectionTolorance=0.02' |
+                                        Where-Object { $_ }) -join ';'
+}
+
 # The performance cores of a hybrid CPU (Windows' CPU set efficiency classes: an Intel Core with
 # P- and E-cores), without the core of CPU 0, within the launch's CPUs: a list such as "1,2,3,4,5",
 # or nothing when every core is alike (the threads are left to Windows there).

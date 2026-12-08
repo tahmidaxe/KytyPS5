@@ -288,6 +288,7 @@ void CopyInto(vk::CommandBuffer command, Image& source, VulkanImage& target) {
 // KYTY_FPS_HUD: frames shown per presented frame, and the panel's normalized rectangle (16 bits
 // per coordinate: x0, y0, x1, y1; 0 = none).
 std::atomic<uint32_t> g_presented_frames {1};
+std::atomic<bool>     g_three_frame_output {false};
 std::atomic<uint64_t> g_static_rect {0};
 
 // No motion under the KYTY_FPS_HUD panel: DLSS-G would move it with the scene behind it.
@@ -1966,6 +1967,10 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 			else std::printf("Frame generation: DLSS-G off: %u frames without inputs (%s)\n", TurnOffAfter, MissingInputs());
 			std::fflush(stdout);
 			g_mode_on = mode_on;
+			if (!mode_on) {
+				g_presented_frames.store(1, std::memory_order_relaxed);
+				g_three_frame_output.store(false, std::memory_order_relaxed);
+			}
 		}
 	}
 
@@ -2136,7 +2141,11 @@ void AfterPresent() {
 	if (g_api.dlssg_get_state(sl::ViewportHandle {0}, state, nullptr) != sl::Result::eOk) {
 		return;
 	}
-	g_presented_frames.store(std::max(state.numFramesActuallyPresented, 1u), std::memory_order_relaxed);
+	const auto shown = std::max(state.numFramesActuallyPresented, 1u);
+	const auto previous = g_presented_frames.exchange(shown, std::memory_order_relaxed);
+	// Keep the input cadence through one missed sample. A sustained bypass, such as
+	// when the game loses focus, releases the output-rate cap.
+	g_three_frame_output.store(g_mode_on && (shown == 3 || previous == 3), std::memory_order_relaxed);
 	// More generated frames asked for than the GPU makes (the launcher's 3x and up): as many as it makes.
 	if (state.numFramesToGenerateMax != 0 && static_cast<uint32_t>(g_generate) > state.numFramesToGenerateMax) {
 		LOGF("frame generation: %d generated frames asked for, the GPU makes up to %u\n", g_generate,
@@ -2146,7 +2155,7 @@ void AfterPresent() {
 		g_generate    = static_cast<int>(state.numFramesToGenerateMax);
 		g_options_set = false;
 	}
-	if (presents % 600 == 1) {
+	if (presents % 600 == 1 || shown != previous) {
 		LOGF("frame generation: status=0x%x presented=%u max_generated=%u vram=%" PRIu64 " MiB\n",
 		     static_cast<uint32_t>(state.status), state.numFramesActuallyPresented,
 		     state.numFramesToGenerateMax, state.estimatedVRAMUsageInBytes >> 20u);
@@ -2171,6 +2180,8 @@ void SwapchainChanging() {
 	g_mode_on     = false;
 	g_run_with    = 0;
 	g_options_set = false; // (the next present sends its sizes again)
+	g_presented_frames.store(1, std::memory_order_relaxed);
+	g_three_frame_output.store(false, std::memory_order_relaxed);
 #elif defined(KYTY_FRAMEGEN_NGX)
 	g_fg_history = false; // (the next frame starts DLSS-G again)
 #endif
@@ -2195,6 +2206,10 @@ uint32_t PresentedFrames() {
 	if (g_fsr) return g_fsr_state.mode_on ? 2u : 1u;
 #endif
 	return g_presented_frames.load(std::memory_order_relaxed);
+}
+
+bool HasThreeFrameOutput() {
+	return g_three_frame_output.load(std::memory_order_relaxed);
 }
 
 void SetStaticRect(float x0, float y0, float x1, float y1) {

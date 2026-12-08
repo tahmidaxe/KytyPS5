@@ -121,6 +121,8 @@ void NoteDroppedFrame();
 // Present thread: the frames DLSS-G showed per presented frame (1 without generation), as last
 // queried (about once a second), for the KYTY_FPS_HUD panel.
 [[nodiscard]] uint32_t PresentedFrames();
+// Any thread: whether Streamline is presenting three frames per game frame, allowing one missed sample.
+[[nodiscard]] bool HasThreeFrameOutput();
 // KYTY_FPS_HUD: the panel's rectangle, normalized to the game image. Its motion vectors are
 // zeroed so generated frames keep the panel in place.
 void SetStaticRect(float x0, float y0, float x1, float y1);

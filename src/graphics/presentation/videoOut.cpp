@@ -1,4 +1,5 @@
 #include "graphics/presentation/videoOut.h"
+#include "frame-gen.h"
 #include "live-counters.h"
 #include "live-trace.h"
 #include "time-census.h"
@@ -34,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <list>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -565,9 +567,41 @@ static uint64_t VblankPeriodTicks() {
 	return std::max<uint64_t>(frequency / std::max(Config::GetVblankFrequency(), 1u), 1);
 }
 
-// VrrFlips: the shortest time from a flip to the next for a frame with `floor` (in vblank periods, as below).
+// VrrFlips: the shortest time from a flip to the next (in vblank periods, as below).
 static uint64_t VrrInterval(const VideoOutConfig& cfg, int floor) {
 	return static_cast<uint64_t>(std::max(floor, cfg.flip_rate) + 1) * VblankPeriodTicks();
+}
+
+// KYTY_FRAMEGEN_OUTPUT_FPS: the output rate for fullscreen 3x DLSS-G on Windows. Pace the
+// guest's 3D flips when Streamline is presenting all three frames. The virtual vblank clock keeps running.
+static uint64_t FrameGenOutputPeriod() {
+#if defined(_WIN32)
+	static const uint64_t period = [] {
+		const char* cap     = std::getenv("KYTY_FRAMEGEN_OUTPUT_FPS");
+		const char* count   = std::getenv("KYTY_FRAMEGEN");
+		const char* backend = std::getenv("KYTY_FRAMEGEN_BACKEND");
+		if (cap == nullptr || count == nullptr || std::string_view(count) != "2" ||
+		    (backend != nullptr && std::string_view(backend) == "fsr") || !Config::FullscreenEnabled()) {
+			return uint64_t {0};
+		}
+		const int fps = std::atoi(cap);
+		if (fps < 60 || fps > 360) return uint64_t {0};
+		const auto frequency = Common::Timer::QueryPerformanceFrequency();
+		std::printf("Frame generation pacing: %d output FPS, %.3f 3D flips/s, virtual vblank %u Hz\n",
+		            fps, static_cast<double>(fps) / 3.0, Config::GetVblankFrequency());
+		std::fflush(stdout);
+		return (frequency * 3u + fps - 1u) / fps;
+	}();
+	return Graphics::Presenter::GeneratesFrames() ? period : 0;
+#else
+	return 0;
+#endif
+}
+
+// A scene with an output-rate limit and the optional VRR flip path both use the timer.
+static uint64_t TimedFlipInterval(const VideoOutConfig& cfg, int floor, bool scene) {
+	const auto output_period = scene && Graphics::FrameGen::HasThreeFrameOutput() ? FrameGenOutputPeriod() : 0;
+	return output_period != 0 || VrrFlips() ? std::max(output_period, VrrInterval(cfg, floor)) : 0;
 }
 
 // The vblanks beyond the next a frame's flip waits for since the last (IsFlipDueLocked).
@@ -582,12 +616,13 @@ static int FlipFloor(const Graphics::Presenter::Frame* frame) {
 }
 
 // `floor`: at least floor + 1 vblanks since the last flip (beyond the game's own flip rate).
-static bool IsFlipDueLocked(const VideoOutConfig& cfg, uint64_t generation, int floor) {
+static bool IsFlipDueLocked(const VideoOutConfig& cfg, uint64_t generation, int floor,
+                            uint64_t timed_interval) {
 	if (!cfg.opened || cfg.closing || cfg.generation != generation) {
 		return false;
 	}
-	if (VrrFlips()) {
-		return Common::Timer::QueryPerformanceCounter() >= cfg.vrr_last + VrrInterval(cfg, floor);
+	if (timed_interval != 0) {
+		return Common::Timer::QueryPerformanceCounter() >= cfg.vrr_last + timed_interval;
 	}
 	if (floor > cfg.flip_rate) {
 		return cfg.vblank_status.count - cfg.last_flip_vblank >= static_cast<uint64_t>(floor) + 1u;
@@ -918,10 +953,11 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
 		const auto period  = std::max(frequency / refresh, uint64_t {1});
 
+		const bool timed_flips = VrrFlips() || FrameGenOutputPeriod() != 0;
 		if (display_check-- == 0) {
 			display_check = 120;
 			// (VrrFlips: the frames flip between the vblanks, on the timer's.)
-			const uint32_t per_tick = display_refused || VrrFlips() ? 0 : m_presenter.DisplayVblanksPerTick(refresh);
+			const uint32_t per_tick = display_refused || timed_flips ? 0 : m_presenter.DisplayVblanksPerTick(refresh);
 			if (per_tick != display_per_tick) {
 				if (per_tick != 0) {
 					std::printf("VSync: the %u Hz vblanks keep to the display's (%u to one)\n", refresh, per_tick);
@@ -968,7 +1004,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			total_wait = 0;
 		}
 		bool flipped_between = false; // VrrFlips: a frame flipped before this vblank
-		if (!waited && total_wait > 0 && VrrFlips() && !m_presenter.IsGuestPaused()) {
+		if (!waited && total_wait > 0 && timed_flips && !m_presenter.IsGuestPaused()) {
 			// Until the vblank, a frame done meanwhile flips once due: the thread sleeps until then, else looks for one
 			// every ~1 ms.
 			const uint64_t deadline = sleep_begin + static_cast<uint64_t>(total_wait);
@@ -1352,14 +1388,18 @@ void FlipQueue::InterruptWait() {
 uint64_t FlipQueue::ReadyDue() {
 	VideoOutConfig* cfg   = nullptr;
 	int             floor = 0;
+	bool            scene = false;
 	{
 		Common::LockGuard lock(m_mutex);
 		if (m_processing || m_requests.empty() || m_requests.front().state != RequestState::Ready) return 0;
-		cfg   = m_requests.front().cfg;
-		floor = FlipFloor(m_requests.front().frame);
+		const auto& request = m_requests.front();
+		cfg   = request.cfg;
+		floor = FlipFloor(request.frame);
+		scene = request.frame != nullptr && Graphics::Presenter::IsSceneFrame(*request.frame);
 	}
 	Common::LockGuard lock(cfg->mutex);
-	return std::max<uint64_t>(cfg->vrr_last + VrrInterval(*cfg, floor), 1);
+	const auto interval = TimedFlipInterval(*cfg, floor, scene);
+	return interval != 0 ? std::max<uint64_t>(cfg->vrr_last + interval, 1) : 0;
 }
 
 static bool FlipTimesWanted() {
@@ -1435,8 +1475,10 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	m_mutex.Unlock();
 
 	r.cfg->mutex.Lock();
+	const bool scene = r.frame != nullptr && Graphics::Presenter::IsSceneFrame(*r.frame);
 	const int floor = FlipFloor(r.frame);
-	if (!IsFlipDueLocked(*r.cfg, r.generation, floor)) {
+	const auto timed_interval = TimedFlipInterval(*r.cfg, floor, scene);
+	if ((between_vblanks && timed_interval == 0) || !IsFlipDueLocked(*r.cfg, r.generation, floor, timed_interval)) {
 		r.cfg->mutex.Unlock();
 		Common::LockGuard queue_lock(m_mutex);
 		m_processing = false;
@@ -1468,11 +1510,12 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 
 	if (r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {
 		const uint64_t now = Common::Timer::QueryPerformanceCounter();
-		if (VrrFlips()) {
-			// On time (within a quarter of a vblank period: the thread's wake-up): the next keeps to the schedule, at most
-			// the vblank rate on average; later (a frame done after it was due): from now.
-			const uint64_t due = r.cfg->vrr_last + VrrInterval(*r.cfg, floor);
+		if (timed_interval != 0) {
+			// Keep the next flip on the schedule when a timer wake-up is a little late. A long hold starts a new one.
+			const uint64_t due = r.cfg->vrr_last + timed_interval;
 			r.cfg->vrr_last    = now - due < VblankPeriodTicks() / 4 ? due : now;
+		} else {
+			r.cfg->vrr_last = now;
 		}
 		if (FlipTimesWanted()) NoteFlip(now, r.done_qpc, between_vblanks);
 		r.cfg->flip_status.count++;

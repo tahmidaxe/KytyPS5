@@ -67,6 +67,18 @@ This command sets the timing and display options.
 
 A local experiment allowed a gameplay flip on each vblank and measured about 80 rendered FPS in the Outpost Passage. Manual play revealed accelerated character motion. Cinematic keeps the game's original two-vblank interval. Generated frames increase the presentation rate while the game continues clocking its own frames at 60 FPS.
 
+## Cinematic with 3× frame generation at 165 Hz
+
+Select a fixed **165 Hz** display mode with G-SYNC off. In the Windows launcher, enable **Fullscreen**, **VSync** and **120 FPS**, and select **3× DLSS Frame Generation**. Use the NVIDIA application profile for KytyPS5 to force VSync and cap the output at 165 FPS, as in the tested setup. Add these command-line options in the launcher.
+
+```powershell
+-Set KYTY_DS_CINEMATIC_FPS=0,KYTY_FRAMEGEN_BASE=60,KYTY_FRAMEGEN_OUTPUT_FPS=165
+```
+
+While DLSS presents three frames per render, Kyty paces 3D flips at **55 rendered FPS** with the **120 Hz guest vblank clock**. If DLSS suspends generation, the 55 FPS cap releases and Cinematic returns to its 60 FPS base. The cap resumes when DLSS starts presenting three frames again.
+
+On PPSA01341 version 01.007.000, the game's timer used a coarse timing correction that made camera movement surge about every 0.20 seconds at 55 rendered FPS. The Windows launcher uses a finer positive correction for this configuration. In the copied-save Nexus test, the recurring jumps disappeared at 164.99 displayed FPS. Full camera turns took within one 17 ms sample of their prior duration.
+
 ## Shader cache after an update
 
 The saved shader-translation cache keys include the executable's size and modification time. A new emulator binary can trigger a one-time regeneration of those translations. The existing static pipeline binaries can still load. After a cold run regenerated 17,696 programs in 42 seconds on the test PC, a second launch reused all 17,696. Let background shader preparation finish and close the game normally to retain the warmed cache.
